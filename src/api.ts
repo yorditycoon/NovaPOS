@@ -197,12 +197,14 @@ export type KitchenTicket = {
 
 export const ALL_SCREENS = [
   "dashboard",
+  "menu",
   "receiving",
   "inventory",
   "categories",
   "cashier",
   "expenses",
   "merchants",
+  "accounts",
   "reports",
   "history",
   "staff",
@@ -328,8 +330,8 @@ export function defaultPermissionsForRole(role: Role): StaffPermissions {
     allowOpenCashDrawer: false,
     showCostOnPos: false,
     showCostOnPriceCheck: false,
-    showXReportOnPos: false,
-    showZReportOnPos: false,
+    showXReportOnPos: true,
+    showZReportOnPos: true,
     showDashboardOnPos: false,
     printDayCloseOnClose: true,
   };
@@ -724,7 +726,8 @@ async function loadState(role: Role, permissions?: StaffPermissions) {
   const canBook =
     perms.screens.includes("reports") ||
     perms.screens.includes("expenses") ||
-    perms.screens.includes("merchants");
+    perms.screens.includes("merchants") ||
+    perms.screens.includes("accounts");
 
   return {
     products,
@@ -864,6 +867,30 @@ export async function supabaseRequest(
     return { state: await loadState(userRole, permissions), user };
   }
 
+  // Log counter opening float
+  if (path === "/counter-open" && method === "POST") {
+    if (!perms.screens.includes("cashier")) {
+      throw new Error("POS access required");
+    }
+    const openingFloat = Math.max(0, Number(body.openingFloat) || 0);
+    const reg = String(body.registerId || "Register 01").trim();
+    const branch = String(body.branchName || "Main Counter").trim();
+    const note = String(body.notes || "").trim();
+    const now = new Date().toISOString();
+
+    await supabase.from("history").insert({
+      id: `h${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`,
+      at: now,
+      type: "Shift Open",
+      title: `Counter opened · ${branch} (${reg})`,
+      detail: `Opening float AED ${openingFloat.toFixed(2)}${note ? ` · ${note}` : ""}`,
+      actor: actorName,
+      amount: openingFloat,
+    });
+
+    return { state: await loadState(role, perms), openedAt: now };
+  }
+
   // Save / update an open table or counter order (Dining, Takeaway, Delivery, Online)
   if (path === "/open-orders" && method === "POST") {
     if (!perms.screens.includes("cashier")) {
@@ -886,7 +913,7 @@ export async function supabaseRequest(
       orderType === "Dining" ? String(body.tableNo || "").trim() || "T1" : null;
     const orderCode =
       String(body.orderCode || "").trim() ||
-      (tableNo ? `${tableNo}C1` : billNo);
+      (tableNo ? "Dish 1" : `#${billNo}`);
 
     const items = (Array.isArray(body.items) ? body.items : []).map(
       (i: any) => ({
@@ -1107,15 +1134,29 @@ export async function supabaseRequest(
     return { state: await loadState(role, perms) };
   }
 
+  // Receiving (inventory stock) & Menu creation
   if (path === "/receiving" && method === "POST") {
-    if (!perms.screens.includes("receiving")) {
+    if (
+      body.type !== "menu" &&
+      !perms.screens.includes("receiving") &&
+      role !== "owner"
+    ) {
       throw new Error("Receiving access required");
     }
-    const quantity = Math.max(1, Number(body.quantity) || 1);
-    const barcode = body.barcode || `${Date.now()}`.slice(-8);
+    const quantity = Math.max(0, Number(body.quantity) || 1);
+    const barcode =
+      String(body.barcode || "").trim() || `${Date.now()}`.slice(-8);
     const unit = String(body.unit || "pcs").trim() || "pcs";
     const supplierItemcode = String(body.supplierItemcode || "").trim() || null;
     const branchName = String(body.branchName || "Main Counter").trim();
+    const itemType =
+      body.type === "menu"
+        ? "menu"
+        : body.type === "ingredient"
+          ? "ingredient"
+          : body.type === "variant"
+            ? "variant"
+            : "quantity";
 
     const { data: existing } = await supabase
       .from("products")
@@ -1143,12 +1184,7 @@ export async function supabaseRequest(
         barcode,
         name: body.name,
         category: body.category,
-        type:
-          body.type === "menu"
-            ? "menu"
-            : body.type === "variant"
-              ? "variant"
-              : "quantity",
+        type: itemType,
         size: body.size || null,
         color: body.color || null,
         unit,
@@ -1158,8 +1194,8 @@ export async function supabaseRequest(
         track_stock: body.trackStock !== false,
         quantity,
         low_at: 3,
-        cost: Number(body.cost),
-        price: Number(body.price),
+        cost: Number(body.cost) || 0,
+        price: Number(body.price) || 0,
         merchant_id: body.merchantId || null,
       });
       if (error) throw new Error(error.message);
@@ -1177,21 +1213,70 @@ export async function supabaseRequest(
 
     const invoiceNumber = String(body.invoiceNumber || "").trim();
     const inputVatRate = Math.max(0, Number(body.vatRate) || 0);
-    const netCost = quantity * Number(body.cost);
+    const netCost = quantity * (Number(body.cost) || 0);
     const inputVatAmount =
       Math.round(netCost * (inputVatRate / 100) * 100) / 100;
 
     await supabase.from("history").insert({
       id: `h${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`,
       at: new Date().toISOString(),
-      type: "Receiving",
-      title: `${merchantName} delivery${invoiceNumber ? ` · Inv ${invoiceNumber}` : ""}`,
+      type: itemType === "menu" ? "Menu" : "Receiving",
+      title:
+        itemType === "menu"
+          ? `Menu item added: ${body.name}`
+          : `${merchantName} delivery${invoiceNumber ? ` · Inv ${invoiceNumber}` : ""}`,
       detail: `${quantity} ${unit} × ${body.name} added (${branchName})${inputVatRate > 0 ? ` (incl. ${inputVatRate}% VAT: AED ${inputVatAmount.toFixed(2)})` : ""}`,
       actor: actorName,
       amount: netCost + inputVatAmount,
     });
 
     return loadState(role, perms);
+  }
+
+  // Edit product / menu item
+  if (
+    path.startsWith("/products/") &&
+    !path.endsWith("/price") &&
+    method === "PUT"
+  ) {
+    const id = path.split("/")[2];
+    const { data: existing } = await supabase
+      .from("products")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+    if (!existing) throw new Error("Item not found");
+
+    const { error } = await supabase
+      .from("products")
+      .update({
+        name: String(body.name ?? existing.name).trim(),
+        category: String(body.category ?? existing.category).trim(),
+        kot_station: body.kotStation ?? existing.kot_station ?? "Kitchen",
+        track_stock:
+          body.trackStock !== undefined
+            ? Boolean(body.trackStock)
+            : existing.track_stock,
+        price:
+          body.price !== undefined
+            ? Number(body.price)
+            : Number(existing.price),
+        cost:
+          body.cost !== undefined ? Number(body.cost) : Number(existing.cost),
+        unit: body.unit ?? existing.unit,
+      })
+      .eq("id", id);
+    if (error) throw new Error(error.message);
+
+    return { state: await loadState(role, perms) };
+  }
+
+  // Delete product / menu item
+  if (path.startsWith("/products/") && method === "DELETE") {
+    const id = path.split("/")[2];
+    const { error } = await supabase.from("products").delete().eq("id", id);
+    if (error) throw new Error(error.message);
+    return { state: await loadState(role, perms) };
   }
 
   if (path === "/checkout" && method === "POST") {
@@ -1247,10 +1332,11 @@ export async function supabaseRequest(
     let cost = 0;
 
     for (const requested of body.items || []) {
+      const baseProductId = String(requested.productId || "").split("::")[0];
       const { data: product } = await supabase
         .from("products")
         .select("*")
-        .eq("id", requested.productId)
+        .eq("id", baseProductId)
         .maybeSingle();
 
       const quantity = Math.max(1, Number(requested.quantity) || 1);
@@ -1773,21 +1859,24 @@ export async function supabaseRequest(
     };
   }
 
+  // Shift Z-Report (own sales) & Day Close (Owner/Manager only)
   if (path === "/z-reports" && method === "POST") {
     if (
       !perms.screens.includes("cashier") &&
       !perms.screens.includes("reports")
     ) {
-      throw new Error("POS or Reports access required to close day");
+      throw new Error("POS or Reports access required");
     }
 
     const reportDate = String(body.reportDate || "").trim();
     if (!reportDate) throw new Error("Report date is required");
     const reportScope: "shift" | "day" =
-      body.reportScope === "shift" ? "shift" : "day";
-    const cashierName =
-      String(body.cashierName || "").trim() ||
-      (reportScope === "shift" ? actorName : "All Cashiers");
+      role === "cashier"
+        ? "shift"
+        : body.reportScope === "shift"
+          ? "shift"
+          : "day";
+    const cashierName = reportScope === "shift" ? actorName : "All Cashiers";
     const registerId =
       String(body.registerId || "Register 01").trim() || "Register 01";
     const branchName =
@@ -2132,10 +2221,11 @@ export async function supabaseRequest(
 
     for (const r of returnItems) {
       const qty = Math.max(1, Number(r.quantity) || 0);
+      const baseProdId = String(r.productId || "").split("::")[0];
       const { data: prod } = await supabase
         .from("products")
         .select("*")
-        .eq("id", r.productId)
+        .eq("id", baseProdId)
         .maybeSingle();
       if (prod && prod.track_stock !== false) {
         await supabase

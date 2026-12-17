@@ -25,9 +25,12 @@ import {
 import {
   loadHardwareSettings,
   openCashDrawer,
+  printBrowserDailySummary,
   printBrowserReceipt,
+  printBrowserZReport,
   printDailySummary,
   printReceipt,
+  printZReport,
   saveHardwareSettings,
   type HardwareSettings,
 } from "./hardware";
@@ -182,6 +185,15 @@ type CategoryGroup = {
   color?: string;
 };
 
+type CounterShiftSession = {
+  openedAt: string;
+  openedBy: string;
+  registerId: string;
+  branchName: string;
+  openingFloat: number;
+  notes?: string;
+};
+
 const UAE_EMIRATES = [
   "Dubai",
   "Abu Dhabi",
@@ -303,6 +315,37 @@ function saveBranchName(branch: string) {
   }
 }
 
+function counterShiftKey(registerId: string) {
+  return `nova-pos-shift-${registerId}`;
+}
+
+function loadCounterShift(registerId: string): CounterShiftSession | null {
+  try {
+    const raw = localStorage.getItem(counterShiftKey(registerId));
+    return raw ? (JSON.parse(raw) as CounterShiftSession) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCounterShift(
+  registerId: string,
+  session: CounterShiftSession | null,
+) {
+  try {
+    if (session) {
+      localStorage.setItem(
+        counterShiftKey(registerId),
+        JSON.stringify(session),
+      );
+    } else {
+      localStorage.removeItem(counterShiftKey(registerId));
+    }
+  } catch {
+    // ignore
+  }
+}
+
 const formatAmount = (n: number) =>
   new Intl.NumberFormat("en-AE", {
     minimumFractionDigits: 2,
@@ -356,7 +399,7 @@ const amharic: Record<string, string> = {
   Overview: "አጠቃላይ",
   "Menu setting": "የምናሌ ቅንብር",
   Receiving: "ዕቃ መቀበያ",
-  Inventory: "ምናሌ እና ክምችት",
+  Inventory: "ክምችት",
   Categories: "ምድቦች",
   Reports: "ሪፖርቶች",
   "Point of sale": "የሬስቶራንት መሸጫ",
@@ -701,11 +744,13 @@ export default function App() {
                   <Icon name="trend" />
                 </div>
                 <div>
-                  <div className="font-display text-[19px] leading-none">
-                    Nova POS
-                  </div>
-                  <div className="mt-1 text-[10px] uppercase tracking-[.18em] text-white/45">
-                    {t("Restaurant POS")}
+                  <div>
+                    <div className="font-display text-[19px] leading-none">
+                      Nova POS
+                    </div>
+                    <div className="mt-1 text-[10px] font-semibold uppercase tracking-[.18em] text-[#86efac]">
+                      Fidel Lounge
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1279,7 +1324,7 @@ function AccountsAndVouchers({
 }
 
 // ============================================================================
-// MENU SETTING (DYNAMIC CATEGORIES FROM loadCategories() + EDIT / DELETE)
+// MENU SETTING (ONLY type === "menu")
 // ============================================================================
 function MenuSetting({
   data,
@@ -1312,10 +1357,12 @@ function MenuSetting({
 
   const menuItems = useMemo(
     () =>
-      data.products.filter((p) =>
-        `${p.name} ${p.category} ${p.kotStation || ""}`
-          .toLowerCase()
-          .includes(menuSearch.toLowerCase()),
+      data.products.filter(
+        (p) =>
+          p.type === "menu" &&
+          `${p.name} ${p.category} ${p.kotStation || ""}`
+            .toLowerCase()
+            .includes(menuSearch.toLowerCase()),
       ),
     [data.products, menuSearch],
   );
@@ -1763,7 +1810,7 @@ function MenuSetting({
 }
 
 // ============================================================================
-// RESTAURANT POS COUNTER
+// RESTAURANT POS COUNTER (TABLE -> DISH 1/2/3, CHANNELS, OPEN/X/Z/CLOSE DAY)
 // ============================================================================
 function RestaurantPosCounter({
   data,
@@ -1801,7 +1848,8 @@ function RestaurantPosCounter({
   const [deliveryServiceBy, setDeliveryServiceBy] = useState("Direct");
   const [tokenNo, setTokenNo] = useState(1);
   const [tableNo, setTableNo] = useState("T1");
-  const [orderCode, setOrderCode] = useState("T1C1");
+  const [dishNo, setDishNo] = useState(1);
+  const [orderCode, setOrderCode] = useState("Dish 1");
   const [pax, setPax] = useState(2);
 
   const [activeOpenOrderId, setActiveOpenOrderId] = useState<string | null>(
@@ -1816,16 +1864,23 @@ function RestaurantPosCounter({
   const [portionProduct, setPortionProduct] = useState<Product | null>(null);
 
   const [showTablePickerModal, setShowTablePickerModal] = useState(false);
+  const [pickerTable, setPickerTable] = useState<string | null>(null);
+
   const [showSwitchModal, setShowSwitchModal] = useState(false);
   const [switchSourceTable, setSwitchSourceTable] = useState("T1");
+  const [switchSourceDish, setSwitchSourceDish] = useState(1);
   const [switchDestTable, setSwitchDestTable] = useState("T2");
+  const [switchDestDish, setSwitchDestDish] = useState(1);
 
   const [showMergeModal, setShowMergeModal] = useState(false);
-  const [selectedMergeTables, setSelectedMergeTables] = useState<string[]>([]);
+  const [selectedMergeKeys, setSelectedMergeKeys] = useState<string[]>([]);
   const [mergeTargetTable, setMergeTargetTable] = useState("T1");
+  const [mergeTargetDish, setMergeTargetDish] = useState(1);
 
   const [showOptionsModal, setShowOptionsModal] = useState(false);
   const [showOpenTablesModal, setShowOpenTablesModal] = useState(false);
+  const [openOrdersTab, setOpenOrdersTab] = useState<OrderChannel>("Dining");
+
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [payMethod, setPayMethod] = useState<
     "Cash" | "Card" | "Credit" | "Split"
@@ -1834,6 +1889,7 @@ function RestaurantPosCounter({
   const [splitCash, setSplitCash] = useState("");
   const [emirate, setEmirate] = useState("Dubai");
   const [receipt, setReceipt] = useState<Sale | null>(null);
+
   const [savingOrder, setSavingOrder] = useState(false);
   const [sendingKot, setSendingKot] = useState(false);
   const [clearingKot, setClearingKot] = useState(false);
@@ -1843,8 +1899,41 @@ function RestaurantPosCounter({
 
   const todayKey = (() => {
     const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+      d.getDate(),
+    ).padStart(2, "0")}`;
   })();
+
+  const canCloseFullDay = role === "owner" || role === "manager";
+  const canViewXReport =
+    role === "owner" || role === "manager" || permissions.showXReportOnPos;
+  const canViewZReport =
+    role === "owner" || role === "manager" || permissions.showZReportOnPos;
+
+  const [counterShift, setCounterShift] = useState<CounterShiftSession | null>(
+    () => loadCounterShift(registerId),
+  );
+  const [showOpenCounterModal, setShowOpenCounterModal] = useState(false);
+  const [openFloatInput, setOpenFloatInput] = useState("0");
+  const [openNotesInput, setOpenNotesInput] = useState("");
+  const [openingCounter, setOpeningCounter] = useState(false);
+
+  const [showXModal, setShowXModal] = useState(false);
+  const [xScope, setXScope] = useState<"shift" | "day">("shift");
+
+  const [showZModal, setShowZModal] = useState(false);
+  const [zScope, setZScope] = useState<"shift" | "day">("shift");
+  const [zDate, setZDate] = useState(todayKey);
+  const [zOpeningFloat, setZOpeningFloat] = useState("0");
+  const [zCashPaidOut, setZCashPaidOut] = useState("0");
+  const [zCountedCash, setZCountedCash] = useState("");
+  const [zNotes, setZNotes] = useState("");
+  const [closingCounter, setClosingCounter] = useState(false);
+  const [activeZReport, setActiveZReport] = useState<ZReport | null>(null);
+
+  useEffect(() => {
+    setCounterShift(loadCounterShift(registerId));
+  }, [registerId]);
 
   const maxAllowedDiscount =
     role === "owner"
@@ -1864,8 +1953,20 @@ function RestaurantPosCounter({
     [data.staff],
   );
 
+  const openOrdersByChannel = useMemo(
+    () => ({
+      Dining: data.openOrders.filter((o) => o.orderType === "Dining"),
+      Takeaway: data.openOrders.filter((o) => o.orderType === "Takeaway"),
+      Delivery: data.openOrders.filter((o) => o.orderType === "Delivery"),
+      Online: data.openOrders.filter((o) => o.orderType === "Online"),
+    }),
+    [data.openOrders],
+  );
+
   const filteredItems = useMemo(() => {
     return data.products.filter((p) => {
+      const sellable = p.type === "menu" || p.price > 0;
+      if (!sellable) return false;
       const catMatch =
         selectedCategory === "All" ||
         p.category.toLowerCase().includes(selectedCategory.toLowerCase());
@@ -1878,11 +1979,42 @@ function RestaurantPosCounter({
     });
   }, [data.products, selectedCategory, searchQuery]);
 
-  function startNewTicket(nextTable = "T1") {
+  function parseDishNo(code?: string): number {
+    const m = /(?:Dish\s*|C)(\d+)$/i.exec(String(code || "").trim());
+    return m ? Math.max(1, Number(m[1])) : 1;
+  }
+
+  function makeDishKey(tName: string, dNum: number) {
+    return `${tName}::${dNum}`;
+  }
+
+  function parseDishKey(key: string): { tName: string; dNum: number } {
+    const [tName, dStr] = key.split("::");
+    return { tName, dNum: Math.max(1, Number(dStr) || 1) };
+  }
+
+  function getTableOrders(tName: string) {
+    return data.openOrders
+      .filter((o) => o.orderType === "Dining" && o.tableNo === tName)
+      .sort((a, b) => parseDishNo(a.orderCode) - parseDishNo(b.orderCode));
+  }
+
+  function getNextDishNo(tName: string): number {
+    const used = new Set(
+      getTableOrders(tName).map((o) => parseDishNo(o.orderCode)),
+    );
+    if (orderType === "Dining" && tableNo === tName) used.add(dishNo);
+    let n = 1;
+    while (used.has(n)) n += 1;
+    return n;
+  }
+
+  function startNewTicket(nextTable = "T1", nextDish = 1) {
     setActiveOpenOrderId(null);
     setBillNo(String(Math.floor(12000 + Math.random() * 8000)));
     setTableNo(nextTable);
-    setOrderCode(`${nextTable}C1`);
+    setDishNo(nextDish);
+    setOrderCode(`Dish ${nextDish}`);
     setLines([]);
     setEditingNoteIdx(null);
     setDiscountPct(0);
@@ -1894,16 +2026,31 @@ function RestaurantPosCounter({
     setShowTrnField(false);
   }
 
-  function handleSelectTable(tName: string) {
+  function handleSwitchChannel(nextType: OrderChannel) {
+    if (nextType === orderType) return;
+    setOrderType(nextType);
+    setActiveOpenOrderId(null);
+    setBillNo(String(Math.floor(12000 + Math.random() * 8000)));
+    setLines([]);
+    setEditingNoteIdx(null);
+    setDiscountPct(0);
+    setOrderCode(nextType === "Dining" ? `Dish ${dishNo}` : nextType);
+  }
+
+  function handleSelectTableDish(tName: string, targetDishNo: number) {
     const existing = data.openOrders.find(
-      (o) => o.orderType === "Dining" && o.tableNo === tName,
+      (o) =>
+        o.orderType === "Dining" &&
+        o.tableNo === tName &&
+        parseDishNo(o.orderCode) === targetDishNo,
     );
     if (existing) {
       recallOrder(existing);
     } else {
-      startNewTicket(tName);
+      startNewTicket(tName, targetDishNo);
       setOrderType("Dining");
     }
+    setPickerTable(null);
     setShowTablePickerModal(false);
     setShowOpenTablesModal(false);
   }
@@ -1994,7 +2141,7 @@ function RestaurantPosCounter({
     if (role !== "owner" && !permissions.allowClearPunchedItems) {
       return notify("Clearing punched items is disabled");
     }
-    startNewTicket(tableNo);
+    startNewTicket(tableNo, dishNo);
   }
 
   function selectDiscount(pct: number) {
@@ -2018,19 +2165,22 @@ function RestaurantPosCounter({
     .reduce((n, l) => n + l.quantity, 0);
 
   async function saveOrderForTable(
-    targetTable: string,
+    targetTable: string | null,
     targetOrderId: string | null,
     targetLines: OrderLineItem[],
+    targetDishNo = dishNo,
+    targetOrderType: OrderChannel = "Dining",
   ) {
     const id = targetOrderId || `ord-${Date.now()}`;
+    const isDining = targetOrderType === "Dining";
     const res = await request("/open-orders", role, {
       method: "POST",
       body: JSON.stringify({
         id,
         billNo,
-        orderType: "Dining",
-        tableNo: targetTable,
-        orderCode: `${targetTable}C1`,
+        orderType: targetOrderType,
+        tableNo: isDining ? targetTable || "T1" : null,
+        orderCode: isDining ? `Dish ${targetDishNo}` : `#${billNo}`,
         tokenNo,
         pax,
         waiterName,
@@ -2057,15 +2207,19 @@ function RestaurantPosCounter({
     setSavingOrder(true);
     try {
       const { res, id } = await saveOrderForTable(
-        orderType === "Dining" ? tableNo : "T1",
+        orderType === "Dining" ? tableNo : null,
         activeOpenOrderId,
         lines,
+        dishNo,
+        orderType,
       );
       onData({ ...fallback, ...res.state });
       setActiveOpenOrderId(id);
       setLines((prev) => prev.map((l) => ({ ...l, saved: true })));
       notify(
-        `Saved ${orderType === "Dining" ? `Table ${tableNo}` : `Order #${billNo}`}`,
+        orderType === "Dining"
+          ? `Saved ${tableNo} · Dish ${dishNo}`
+          : `Saved ${orderType} #${billNo}`,
       );
     } catch (err) {
       notify((err as Error).message);
@@ -2076,47 +2230,76 @@ function RestaurantPosCounter({
 
   async function handleSwitchTablesSubmit(e: FormEvent) {
     e.preventDefault();
-    const src = switchSourceTable.trim();
-    const dst = switchDestTable.trim();
-    if (!src || !dst || src === dst) {
-      return notify("Choose two different tables");
+    const srcT = switchSourceTable.trim();
+    const dstT = switchDestTable.trim();
+    const srcD = Math.max(1, Number(switchSourceDish) || 1);
+    const dstD = Math.max(1, Number(switchDestDish) || 1);
+
+    if (!srcT || !dstT || (srcT === dstT && srcD === dstD)) {
+      return notify("Choose two different Table / Dish slots");
     }
 
     const srcOrder = data.openOrders.find(
-      (o) => o.orderType === "Dining" && o.tableNo === src,
+      (o) =>
+        o.orderType === "Dining" &&
+        o.tableNo === srcT &&
+        parseDishNo(o.orderCode) === srcD,
     );
-    const itemsToMove = srcOrder
-      ? srcOrder.items
-      : src === tableNo
-        ? lines
-        : [];
+    const isCurrentSrc =
+      orderType === "Dining" && tableNo === srcT && dishNo === srcD;
+    const itemsToMove = srcOrder ? srcOrder.items : isCurrentSrc ? lines : [];
+
     if (!itemsToMove.length) {
-      return notify(`Table ${src} has no order to switch`);
+      return notify(`${srcT} · Dish ${srcD} has no order to switch`);
+    }
+
+    const dstExisting = data.openOrders.find(
+      (o) =>
+        o.orderType === "Dining" &&
+        o.tableNo === dstT &&
+        parseDishNo(o.orderCode) === dstD,
+    );
+    if (dstExisting) {
+      return notify(
+        `${dstT} · Dish ${dstD} already has an open order. Use Merge Orders or pick an empty dish.`,
+      );
     }
 
     setSwitchingTable(true);
     try {
-      const { res, id } = await saveOrderForTable(dst, null, itemsToMove);
+      const { res, id } = await saveOrderForTable(
+        dstT,
+        null,
+        itemsToMove,
+        dstD,
+        "Dining",
+      );
       if (srcOrder) {
         await request(`/open-orders/${srcOrder.id}/cancel`, role, {
           method: "POST",
-          body: JSON.stringify({ reason: `Switched from ${src} to ${dst}` }),
+          body: JSON.stringify({
+            reason: `Switched from ${srcT} Dish ${srcD} to ${dstT} Dish ${dstD}`,
+          }),
         });
-      } else if (src === tableNo && activeOpenOrderId) {
+      } else if (isCurrentSrc && activeOpenOrderId) {
         await request(`/open-orders/${activeOpenOrderId}/cancel`, role, {
           method: "POST",
-          body: JSON.stringify({ reason: `Switched from ${src} to ${dst}` }),
+          body: JSON.stringify({
+            reason: `Switched from ${srcT} Dish ${srcD} to ${dstT} Dish ${dstD}`,
+          }),
         });
       }
+
       const freshState = await request("/state", role);
       onData({ ...fallback, ...(freshState || res.state) });
       setOrderType("Dining");
-      setTableNo(dst);
-      setOrderCode(`${dst}C1`);
+      setTableNo(dstT);
+      setDishNo(dstD);
+      setOrderCode(`Dish ${dstD}`);
       setActiveOpenOrderId(id);
       setLines(itemsToMove.map((i) => ({ ...i, saved: true })));
       setShowSwitchModal(false);
-      notify(`Switched & saved ${src} → ${dst}`);
+      notify(`Switched ${srcT} · Dish ${srcD} → ${dstT} · Dish ${dstD}`);
     } catch (err) {
       notify((err as Error).message);
     } finally {
@@ -2124,74 +2307,101 @@ function RestaurantPosCounter({
     }
   }
 
-  function toggleMergeTableSelection(tName: string) {
-    setSelectedMergeTables((prev) =>
-      prev.includes(tName) ? prev.filter((x) => x !== tName) : [...prev, tName],
+  function toggleMergeDishSelection(key: string) {
+    setSelectedMergeKeys((prev) =>
+      prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key],
     );
   }
 
   async function handleMergeSelectedTables(e: FormEvent) {
     e.preventDefault();
-    if (selectedMergeTables.length < 2) {
-      return notify("Select 2 or more tables to merge");
+    if (selectedMergeKeys.length < 2) {
+      return notify("Select 2 or more dishes to merge");
     }
-    const dest = mergeTargetTable.trim() || selectedMergeTables[0];
+
+    const destT = mergeTargetTable.trim();
+    const destD = Math.max(1, Number(mergeTargetDish) || 1);
+    const destKey = makeDishKey(destT, destD);
 
     setMergingOrder(true);
     try {
       const mergedMap = new Map<string, OrderLineItem>();
       const ordersToCancel: OpenOrder[] = [];
 
-      for (const tName of selectedMergeTables) {
+      for (const key of selectedMergeKeys) {
+        const { tName, dNum } = parseDishKey(key);
         const ord = data.openOrders.find(
-          (o) => o.orderType === "Dining" && o.tableNo === tName,
+          (o) =>
+            o.orderType === "Dining" &&
+            o.tableNo === tName &&
+            parseDishNo(o.orderCode) === dNum,
         );
-        const sourceItems = ord ? ord.items : tName === tableNo ? lines : [];
+        const isCurrent =
+          orderType === "Dining" && tableNo === tName && dishNo === dNum;
+        const sourceItems = ord ? ord.items : isCurrent ? lines : [];
+
         for (const item of sourceItems) {
-          const key = `${item.productId}::${item.name}::${item.note || ""}`;
-          const existing = mergedMap.get(key);
+          const lineKey = `${item.productId}::${item.name}::${item.note || ""}`;
+          const existing = mergedMap.get(lineKey);
           if (existing) {
-            mergedMap.set(key, {
+            mergedMap.set(lineKey, {
               ...existing,
               quantity: existing.quantity + item.quantity,
               saved: true,
             });
           } else {
-            mergedMap.set(key, { ...item, saved: true });
+            mergedMap.set(lineKey, { ...item, saved: true });
           }
         }
-        if (ord && ord.tableNo !== dest) {
+
+        if (ord && key !== destKey) {
           ordersToCancel.push(ord);
         }
       }
 
       const combinedItems = Array.from(mergedMap.values());
+      if (!combinedItems.length) {
+        setMergingOrder(false);
+        return notify("Selected dishes have no items to merge");
+      }
+
       const destExisting = data.openOrders.find(
-        (o) => o.orderType === "Dining" && o.tableNo === dest,
+        (o) =>
+          o.orderType === "Dining" &&
+          o.tableNo === destT &&
+          parseDishNo(o.orderCode) === destD,
       );
+
       const { res, id } = await saveOrderForTable(
-        dest,
+        destT,
         destExisting ? destExisting.id : null,
         combinedItems,
+        destD,
+        "Dining",
       );
 
       for (const oldOrd of ordersToCancel) {
         await request(`/open-orders/${oldOrd.id}/cancel`, role, {
           method: "POST",
-          body: JSON.stringify({ reason: `Merged into ${dest}` }),
+          body: JSON.stringify({
+            reason: `Merged into ${destT} Dish ${destD}`,
+          }),
         });
       }
 
       const latestState = await request("/state", role);
       onData({ ...fallback, ...(latestState || res.state) });
       setOrderType("Dining");
-      setTableNo(dest);
-      setOrderCode(`${dest}C1`);
+      setTableNo(destT);
+      setDishNo(destD);
+      setOrderCode(`Dish ${destD}`);
       setActiveOpenOrderId(id);
       setLines(combinedItems);
-      setSelectedMergeTables([]);
+      setSelectedMergeKeys([]);
       setShowMergeModal(false);
-      notify(`Merged ${selectedMergeTables.join(", ")} into ${dest}`);
+      notify(
+        `Merged ${selectedMergeKeys.length} dishes into ${destT} · Dish ${destD}`,
+      );
     } catch (err) {
       notify((err as Error).message);
     } finally {
@@ -2200,11 +2410,15 @@ function RestaurantPosCounter({
   }
 
   function recallOrder(ord: OpenOrder) {
+    const recalledDish = parseDishNo(ord.orderCode);
     setActiveOpenOrderId(ord.id);
     setBillNo(ord.billNo);
     setOrderType(ord.orderType);
     setTableNo(ord.tableNo || "T1");
-    setOrderCode(ord.orderCode || ord.billNo);
+    setDishNo(recalledDish);
+    setOrderCode(
+      ord.orderType === "Dining" ? `Dish ${recalledDish}` : `#${ord.billNo}`,
+    );
     setTokenNo(ord.tokenNo || 1);
     setPax(ord.pax || 1);
     setWaiterName(ord.waiterName || "");
@@ -2232,7 +2446,8 @@ function RestaurantPosCounter({
         method: "POST",
         body: JSON.stringify({
           openOrderId: activeOpenOrderId,
-          tableNo: orderType === "Dining" ? tableNo : null,
+          tableNo:
+            orderType === "Dining" ? `${tableNo} · Dish ${dishNo}` : null,
           orderType,
           tokenNo,
           waiterName,
@@ -2269,6 +2484,11 @@ function RestaurantPosCounter({
 
   async function handleCheckout(e: FormEvent) {
     e.preventDefault();
+    if (!counterShift) {
+      setShowPaymentModal(false);
+      setShowOpenCounterModal(true);
+      return notify("Open the counter first before settling bills");
+    }
     if (!lines.length) return;
     if (discountPct > maxAllowedDiscount) {
       return notify(`Discount limit is ${maxAllowedDiscount}%`);
@@ -2301,7 +2521,8 @@ function RestaurantPosCounter({
           registerId,
           branchName,
           orderType,
-          tableNo: orderType === "Dining" ? tableNo : null,
+          tableNo:
+            orderType === "Dining" ? `${tableNo} · Dish ${dishNo}` : null,
           tokenNo,
           pax,
           waiterName,
@@ -2320,7 +2541,7 @@ function RestaurantPosCounter({
       setShowPaymentModal(false);
       setCashTendered("");
       setSplitCash("");
-      startNewTicket("T1");
+      startNewTicket("T1", 1);
       setTokenNo((n) => n + 1);
       notify(`Settled · ${res.receipt.id}`);
       try {
@@ -2335,23 +2556,135 @@ function RestaurantPosCounter({
     }
   }
 
-  async function printUserReport(kind: "X" | "Y") {
-    const userSales = data.sales.filter(
-      (s) => s.at.slice(0, 10) === todayKey && s.cashier === currentUserName,
+  function summarizeSales(list: Sale[]) {
+    const grossSales = list.reduce((s, r) => s + r.subtotal, 0);
+    const totalSales = list.reduce((s, r) => s + r.total, 0);
+    const discounts = Math.max(
+      0,
+      Math.round((grossSales - totalSales) * 100) / 100,
     );
-    if (!userSales.length) {
-      return notify(`No ${kind}-Report sales for ${currentUserName} today`);
+    const vatCollected =
+      Math.round(list.reduce((s, r) => s + (r.vatAmount || 0), 0) * 100) / 100;
+    const netTaxable = Math.round((totalSales - vatCollected) * 100) / 100;
+    const cashSales = list
+      .filter((s) => s.method === "Cash")
+      .reduce((s, r) => s + r.total, 0);
+    const cardSales = list
+      .filter((s) => s.method === "Card")
+      .reduce((s, r) => s + r.total, 0);
+    const splitSales = list
+      .filter((s) => s.method === "Split")
+      .reduce((s, r) => s + r.total, 0);
+    const creditSales = list
+      .filter((s) => s.method === "Credit")
+      .reduce((s, r) => s + r.total, 0);
+
+    const byChannel: Record<OrderChannel, { count: number; total: number }> = {
+      Dining: { count: 0, total: 0 },
+      Takeaway: { count: 0, total: 0 },
+      Delivery: { count: 0, total: 0 },
+      Online: { count: 0, total: 0 },
+    };
+    for (const s of list) {
+      const ch: OrderChannel = s.orderType || "Dining";
+      byChannel[ch].count += 1;
+      byChannel[ch].total += s.total;
     }
+
+    return {
+      receiptCount: list.length,
+      grossSales,
+      discounts,
+      netTaxable,
+      vatCollected,
+      totalSales,
+      cashSales,
+      cardSales,
+      splitSales,
+      creditSales,
+      byChannel,
+    };
+  }
+
+  const salesForZDate = useMemo(
+    () =>
+      data.sales.filter((s) => {
+        const d = new Date(s.at);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+          d.getDate(),
+        ).padStart(2, "0")}`;
+        return key === zDate;
+      }),
+    [data.sales, zDate],
+  );
+
+  const xSales = useMemo(() => {
+    const todaySales = data.sales.filter((s) => {
+      const d = new Date(s.at);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+        d.getDate(),
+      ).padStart(2, "0")}`;
+      return key === todayKey;
+    });
+    return xScope === "shift"
+      ? todaySales.filter((s) => s.cashier === currentUserName)
+      : todaySales;
+  }, [data.sales, todayKey, xScope, currentUserName]);
+
+  const zScopedSales = useMemo(
+    () =>
+      zScope === "shift"
+        ? salesForZDate.filter((s) => s.cashier === currentUserName)
+        : salesForZDate,
+    [salesForZDate, zScope, currentUserName],
+  );
+
+  async function handleOpenCounterSubmit(e: FormEvent) {
+    e.preventDefault();
+    const floatVal = Math.max(0, Number(openFloatInput) || 0);
+    setOpeningCounter(true);
     try {
-      await printDailySummary(
-        userSales,
-        `${todayKey} (${kind} · ${currentUserName})`,
-        hw,
-      );
-      notify(`${kind}-Report printed for ${currentUserName}`);
-    } catch {
-      notify(`${kind}-Report ready for ${currentUserName}`);
+      const res = await request("/counter-open", role, {
+        method: "POST",
+        body: JSON.stringify({
+          openingFloat: floatVal,
+          registerId,
+          branchName,
+          notes: openNotesInput,
+        }),
+      });
+      if (res?.state) onData({ ...fallback, ...res.state });
+      const session: CounterShiftSession = {
+        openedAt: res?.openedAt || new Date().toISOString(),
+        openedBy: currentUserName,
+        registerId,
+        branchName,
+        openingFloat: floatVal,
+        notes: openNotesInput.trim() || undefined,
+      };
+      saveCounterShift(registerId, session);
+      setCounterShift(session);
+      setShowOpenCounterModal(false);
+      setOpenNotesInput("");
+      notify(`Counter opened with AED ${floatVal.toFixed(2)} float`);
+    } catch (err) {
+      notify((err as Error).message);
+    } finally {
+      setOpeningCounter(false);
     }
+  }
+
+  function openZCloseModal(defaultScope: "shift" | "day" = "shift") {
+    if (!canViewZReport) {
+      return notify("Z-Report permission is disabled for this account");
+    }
+    setZScope(canCloseFullDay ? defaultScope : "shift");
+    setZDate(todayKey);
+    setZOpeningFloat(counterShift ? counterShift.openingFloat.toFixed(2) : "0");
+    setZCashPaidOut("0");
+    setZCountedCash("");
+    setZNotes("");
+    setShowZModal(true);
   }
 
   const latestKot = data.kitchenTickets[0];
@@ -2360,53 +2693,199 @@ function RestaurantPosCounter({
     0,
     Math.round((cashTenderedNum - total) * 100) / 100,
   );
-  const savedDiningOrders = data.openOrders.filter(
-    (o) => o.orderType === "Dining" && o.tableNo,
-  );
+  const savedDiningOrders = openOrdersByChannel.Dining.filter((o) => o.tableNo);
 
   return (
     <div className="mx-auto max-w-[1560px] space-y-3">
+      {/* TOP BAR: CHANNELS + TABLE/DISH + COUNTER OPEN / X / Z / CLOSE DAY */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#e2e8f0] bg-white px-3.5 py-2.5 shadow-2xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          {ORDER_TYPES.map((type) => (
-            <button
-              key={type}
-              type="button"
-              onClick={() => setOrderType(type)}
-              className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
-                orderType === type
-                  ? "bg-[#0f172a] text-white shadow-xs"
-                  : "bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0]"
-              }`}
-            >
-              {type}
-            </button>
-          ))}
+          {ORDER_TYPES.map((type) => {
+            const count = openOrdersByChannel[type].length;
+            return (
+              <button
+                key={type}
+                type="button"
+                onClick={() => handleSwitchChannel(type)}
+                className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                  orderType === type
+                    ? "bg-[#0f172a] text-white shadow-xs"
+                    : "bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0]"
+                }`}
+              >
+                <span>{type}</span>
+                {count > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold ${
+                      orderType === type
+                        ? "bg-[#22c55e] text-[#052e16]"
+                        : "bg-[#e2e8f0] text-[#0f172a]"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
           <span className="mx-1 hidden h-5 w-px bg-[#e2e8f0] sm:inline-block" />
 
-          <button
-            type="button"
-            onClick={() => setShowTablePickerModal(true)}
-            className="flex items-center gap-1.5 rounded-xl border border-[#16a34a] bg-[#dcfce7] px-3.5 py-2 text-xs font-extrabold text-[#14532d] hover:bg-[#bbf7d0]"
-          >
-            <span>Table: {tableNo}</span>
-            <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px]">
-              {ALL_TABLES.length}
-            </span>
-          </button>
+          {orderType === "Dining" ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setPickerTable(null);
+                  setShowTablePickerModal(true);
+                }}
+                className="flex items-center gap-1.5 rounded-xl border border-[#16a34a] bg-[#dcfce7] px-3.5 py-2 text-xs font-extrabold text-[#14532d] hover:bg-[#bbf7d0]"
+              >
+                <span>
+                  {tableNo} · Dish {dishNo}
+                </span>
+                <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px]">
+                  {ALL_TABLES.length}
+                </span>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-1">
+                {Array.from(
+                  new Set([
+                    ...getTableOrders(tableNo).map((o) =>
+                      parseDishNo(o.orderCode),
+                    ),
+                    dishNo,
+                  ]),
+                )
+                  .sort((a, b) => a - b)
+                  .map((dNum) => (
+                    <button
+                      key={dNum}
+                      type="button"
+                      onClick={() => handleSelectTableDish(tableNo, dNum)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition ${
+                        dishNo === dNum
+                          ? "bg-[#16a34a] text-white"
+                          : "border border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:bg-[#e2e8f0]"
+                      }`}
+                    >
+                      Dish {dNum}
+                    </button>
+                  ))}
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSelectTableDish(tableNo, getNextDishNo(tableNo))
+                  }
+                  className="rounded-lg border border-dashed border-[#16a34a] bg-[#f0fdf4] px-2.5 py-1.5 text-xs font-bold text-[#15803d] hover:bg-[#dcfce7]"
+                >
+                  + Dish
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenOrdersTab(orderType);
+                  setShowOpenTablesModal(true);
+                }}
+                className="flex items-center gap-1.5 rounded-xl border border-[#0284c7] bg-[#e0f2fe] px-3.5 py-2 text-xs font-extrabold text-[#0c4a6e] hover:bg-[#bae6fd]"
+              >
+                <span>Open {orderType} Orders</span>
+                <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px]">
+                  {openOrdersByChannel[orderType].length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveOpenOrderId(null);
+                  setBillNo(String(Math.floor(12000 + Math.random() * 8000)));
+                  setLines([]);
+                  setCustomerName("");
+                  setPhone("");
+                  setAddress("");
+                  setLocation("");
+                  setDiscountPct(0);
+                }}
+                className="rounded-xl border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-xs font-bold text-[#334155] hover:bg-[#e2e8f0]"
+              >
+                + New {orderType}
+              </button>
+            </>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowOptionsModal(true)}
-          className="secondary-button py-1.5! text-xs!"
-        >
-          More Tools
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setOpenFloatInput(
+                counterShift ? counterShift.openingFloat.toFixed(2) : "0",
+              );
+              setShowOpenCounterModal(true);
+            }}
+            className={`rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+              counterShift
+                ? "border-[#bbf7d0] bg-[#f0fdf4] text-[#166534]"
+                : "border-[#f59e0b] bg-[#fef3c7] text-[#92400e]"
+            }`}
+          >
+            {counterShift
+              ? `Open · Float AED ${counterShift.openingFloat.toFixed(2)}`
+              : "Open Counter"}
+          </button>
+
+          {canViewXReport && (
+            <button
+              type="button"
+              onClick={() => {
+                setXScope("shift");
+                setShowXModal(true);
+              }}
+              className="secondary-button py-1.5! text-xs!"
+            >
+              X-Report
+            </button>
+          )}
+
+          {canViewZReport && (
+            <button
+              type="button"
+              onClick={() => openZCloseModal("shift")}
+              className="rounded-xl border border-[#cbd5e1] bg-white px-3 py-1.5 text-xs font-bold text-[#0f172a] hover:bg-[#f1f5f9]"
+            >
+              Z-Report (My Shift)
+            </button>
+          )}
+
+          {canCloseFullDay && (
+            <button
+              type="button"
+              onClick={() => openZCloseModal("day")}
+              className="rounded-xl bg-[#0f172a] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#1e293b]"
+            >
+              Close Day
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowOptionsModal(true)}
+            className="secondary-button py-1.5! text-xs!"
+          >
+            More Tools
+          </button>
+        </div>
       </div>
 
+      {/* MAIN POS GRID */}
       <div className="grid gap-4 xl:grid-cols-[460px_1fr]">
+        {/* LEFT: TICKET */}
         <section className="card flex min-h-[660px] flex-col overflow-hidden">
           <div className="border-b border-[#e2e8f0] bg-[#f8fafc] p-3.5">
             <div className="flex items-center justify-between">
@@ -2416,7 +2895,7 @@ function RestaurantPosCounter({
                 </span>
                 <span className="text-xs font-bold text-[#16a34a]">
                   {orderType === "Dining"
-                    ? `Table ${tableNo} (${orderCode})`
+                    ? `Table ${tableNo} · ${orderCode}`
                     : orderType}
                 </span>
               </div>
@@ -2742,6 +3221,13 @@ function RestaurantPosCounter({
                 type="button"
                 disabled={!lines.length}
                 onClick={() => {
+                  if (!counterShift) {
+                    setOpenFloatInput("0");
+                    setShowOpenCounterModal(true);
+                    return notify(
+                      "Open the counter with your starting float before settling bills",
+                    );
+                  }
                   setPayMethod("Cash");
                   setCashTendered(total.toFixed(2));
                   setSplitCash("");
@@ -2763,6 +3249,7 @@ function RestaurantPosCounter({
           </div>
         </section>
 
+        {/* RIGHT: MENU TILES */}
         <section className="flex flex-col space-y-3">
           <div className="card p-3.5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -2776,7 +3263,13 @@ function RestaurantPosCounter({
                       : "bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0]"
                   }`}
                 >
-                  All ({data.products.length})
+                  All (
+                  {
+                    data.products.filter(
+                      (p) => p.type === "menu" || p.price > 0,
+                    ).length
+                  }
+                  )
                 </button>
                 {categories.map((cat) => (
                   <button
@@ -2888,91 +3381,209 @@ function RestaurantPosCounter({
         </section>
       </div>
 
+      {/* TABLE -> DISH PICKER MODAL */}
       {showTablePickerModal && (
         <div className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[#0f172a]/60 p-4 backdrop-blur-sm">
           <div className="my-6 w-full max-w-4xl rounded-3xl bg-white p-6 shadow-2xl">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <p className="eyebrow">Dining Floor Plan</p>
-                <h3 className="font-display text-2xl">Select Table</h3>
+                <p className="eyebrow">
+                  {pickerTable
+                    ? `Table ${pickerTable} · Customers / Dishes`
+                    : "Dining Floor Plan"}
+                </p>
+                <h3 className="font-display text-2xl">
+                  {pickerTable
+                    ? `Select Dish (${pickerTable})`
+                    : "Select Table"}
+                </h3>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowTablePickerModal(false)}
-                className="icon-button text-lg"
-              >
-                ×
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-              {ALL_TABLES.map((tName) => {
-                const openTab = data.openOrders.find(
-                  (o) => o.orderType === "Dining" && o.tableNo === tName,
-                );
-                const isCurrent = tableNo === tName && orderType === "Dining";
-                const dishList = openTab
-                  ? openTab.items.slice(0, 5)
-                  : isCurrent
-                    ? lines.slice(0, 5)
-                    : [];
-
-                return (
+              <div className="flex items-center gap-2">
+                {pickerTable && (
                   <button
-                    key={tName}
                     type="button"
-                    onClick={() => handleSelectTable(tName)}
-                    className={`flex flex-col justify-between rounded-2xl border p-3 text-left text-xs transition ${
-                      isCurrent
-                        ? "border-[#16a34a] bg-[#f0fdf4]"
-                        : openTab
-                          ? "border-[#f59e0b] bg-[#fffbeb]"
-                          : "border-[#e2e8f0] bg-[#f8fafc] hover:border-[#22c55e]"
-                    }`}
+                    onClick={() => setPickerTable(null)}
+                    className="secondary-button py-1.5! text-xs!"
                   >
-                    <div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm font-extrabold text-[#0f172a]">
-                          {tName}
-                        </span>
-                        <span className="font-mono text-[11px] font-bold text-[#15803d]">
-                          {openTab
-                            ? `AED ${openTab.total.toFixed(2)}`
-                            : isCurrent
-                              ? `AED ${total.toFixed(2)}`
-                              : "Free"}
-                        </span>
-                      </div>
-
-                      <div className="mt-2 min-h-[78px] space-y-1">
-                        {dishList.map((d, i) => (
-                          <div
-                            key={`${d.productId}-${i}`}
-                            className="flex items-center justify-between truncate text-[11px] text-[#334155]"
-                          >
-                            <span className="truncate">
-                              {d.quantity}× {d.name}
-                            </span>
-                            <span className="ml-1 font-mono text-[10px] text-[#64748b]">
-                              {(d.quantity * d.price).toFixed(0)}
-                            </span>
-                          </div>
-                        ))}
-                        {!dishList.length && (
-                          <div className="pt-4 text-center text-[11px] text-[#94a3b8]">
-                            No dishes
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                    ← All Tables
                   </button>
-                );
-              })}
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerTable(null);
+                    setShowTablePickerModal(false);
+                  }}
+                  className="icon-button text-lg"
+                >
+                  ×
+                </button>
+              </div>
             </div>
+
+            {!pickerTable ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                {ALL_TABLES.map((tName) => {
+                  const tableOrders = getTableOrders(tName);
+                  const isCurrentTable =
+                    tableNo === tName && orderType === "Dining";
+                  const tableTotal =
+                    tableOrders.reduce((s, o) => s + o.total, 0) +
+                    (isCurrentTable && !activeOpenOrderId ? total : 0);
+
+                  return (
+                    <button
+                      key={tName}
+                      type="button"
+                      onClick={() => setPickerTable(tName)}
+                      className={`flex flex-col justify-between rounded-2xl border p-3 text-left text-xs transition ${
+                        isCurrentTable
+                          ? "border-[#16a34a] bg-[#f0fdf4]"
+                          : tableOrders.length > 0
+                            ? "border-[#f59e0b] bg-[#fffbeb]"
+                            : "border-[#e2e8f0] bg-[#f8fafc] hover:border-[#22c55e]"
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm font-extrabold text-[#0f172a]">
+                            {tName}
+                          </span>
+                          <span className="font-mono text-[11px] font-bold text-[#15803d]">
+                            {tableOrders.length > 0 ||
+                            (isCurrentTable && lines.length > 0)
+                              ? `AED ${tableTotal.toFixed(2)}`
+                              : "Free"}
+                          </span>
+                        </div>
+
+                        <div className="mt-2 min-h-[78px] space-y-1">
+                          {tableOrders.map((ord) => (
+                            <div
+                              key={ord.id}
+                              className="flex items-center justify-between rounded-lg bg-white/80 px-2 py-1 text-[11px] font-semibold text-[#334155]"
+                            >
+                              <span>Dish {parseDishNo(ord.orderCode)}</span>
+                              <span className="font-mono text-[10px] text-[#15803d]">
+                                AED {ord.total.toFixed(2)}
+                              </span>
+                            </div>
+                          ))}
+                          {!tableOrders.length && (
+                            <div className="pt-4 text-center text-[11px] text-[#94a3b8]">
+                              No dishes
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
+                  {(() => {
+                    const tableOrders = getTableOrders(pickerTable);
+                    const maxDish = Math.max(
+                      3,
+                      ...tableOrders.map((o) => parseDishNo(o.orderCode)),
+                      tableNo === pickerTable ? dishNo : 1,
+                    );
+                    const dishSlots = Array.from(
+                      { length: maxDish },
+                      (_, i) => i + 1,
+                    );
+
+                    return dishSlots.map((dNum) => {
+                      const openTab = tableOrders.find(
+                        (o) => parseDishNo(o.orderCode) === dNum,
+                      );
+                      const isCurrentDish =
+                        orderType === "Dining" &&
+                        tableNo === pickerTable &&
+                        dishNo === dNum;
+                      const dishItems = openTab
+                        ? openTab.items.slice(0, 4)
+                        : isCurrentDish
+                          ? lines.slice(0, 4)
+                          : [];
+
+                      return (
+                        <button
+                          key={dNum}
+                          type="button"
+                          onClick={() =>
+                            handleSelectTableDish(pickerTable, dNum)
+                          }
+                          className={`flex flex-col justify-between rounded-2xl border p-3.5 text-left text-xs transition ${
+                            isCurrentDish
+                              ? "border-[#16a34a] bg-[#f0fdf4]"
+                              : openTab
+                                ? "border-[#f59e0b] bg-[#fffbeb]"
+                                : "border-[#e2e8f0] bg-[#f8fafc] hover:border-[#22c55e]"
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-center justify-between">
+                              <span className="text-sm font-extrabold text-[#0f172a]">
+                                Dish {dNum}
+                              </span>
+                              <span className="font-mono text-[11px] font-bold text-[#15803d]">
+                                {openTab
+                                  ? `AED ${openTab.total.toFixed(2)}`
+                                  : isCurrentDish
+                                    ? `AED ${total.toFixed(2)}`
+                                    : "Free"}
+                              </span>
+                            </div>
+                            <div className="mt-2 min-h-[72px] space-y-1">
+                              {dishItems.map((it, i) => (
+                                <div
+                                  key={`${it.productId}-${i}`}
+                                  className="flex items-center justify-between truncate text-[11px] text-[#334155]"
+                                >
+                                  <span className="truncate">
+                                    {it.quantity}× {it.name}
+                                  </span>
+                                  <span className="ml-1 font-mono text-[10px] text-[#64748b]">
+                                    {(it.quantity * it.price).toFixed(0)}
+                                  </span>
+                                </div>
+                              ))}
+                              {!dishItems.length && (
+                                <div className="pt-4 text-center text-[11px] text-[#94a3b8]">
+                                  Tap to start Dish {dNum}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    });
+                  })()}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSelectTableDish(
+                      pickerTable,
+                      getNextDishNo(pickerTable),
+                    )
+                  }
+                  className="primary-button w-full justify-center"
+                >
+                  + Add New Dish (Dish {getNextDishNo(pickerTable)}) on{" "}
+                  {pickerTable}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
 
+      {/* SWITCH TABLE / DISH MODAL */}
       {showSwitchModal && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-[#0f172a]/60 p-4 backdrop-blur-sm">
           <form
@@ -2982,7 +3593,7 @@ function RestaurantPosCounter({
             <div className="mb-4 flex items-center justify-between">
               <div>
                 <p className="eyebrow">Dining Transfer</p>
-                <h3 className="font-display text-2xl">Switch Table</h3>
+                <h3 className="font-display text-2xl">Switch Table / Dish</h3>
               </div>
               <button
                 type="button"
@@ -2998,7 +3609,14 @@ function RestaurantPosCounter({
                 From Table
                 <select
                   value={switchSourceTable}
-                  onChange={(e) => setSwitchSourceTable(e.target.value)}
+                  onChange={(e) => {
+                    const t = e.target.value;
+                    setSwitchSourceTable(t);
+                    const first = getTableOrders(t)[0];
+                    setSwitchSourceDish(
+                      first ? parseDishNo(first.orderCode) : 1,
+                    );
+                  }}
                 >
                   {ALL_TABLES.map((tName) => (
                     <option key={tName} value={tName}>
@@ -3007,11 +3625,40 @@ function RestaurantPosCounter({
                   ))}
                 </select>
               </label>
+
+              <label className="field-label">
+                From Dish
+                <select
+                  value={switchSourceDish}
+                  onChange={(e) => setSwitchSourceDish(Number(e.target.value))}
+                >
+                  {Array.from(
+                    new Set([
+                      1,
+                      ...getTableOrders(switchSourceTable).map((o) =>
+                        parseDishNo(o.orderCode),
+                      ),
+                      switchSourceTable === tableNo ? dishNo : 1,
+                    ]),
+                  )
+                    .sort((a, b) => a - b)
+                    .map((dNum) => (
+                      <option key={dNum} value={dNum}>
+                        Dish {dNum}
+                      </option>
+                    ))}
+                </select>
+              </label>
+
               <label className="field-label">
                 To Table
                 <select
                   value={switchDestTable}
-                  onChange={(e) => setSwitchDestTable(e.target.value)}
+                  onChange={(e) => {
+                    const t = e.target.value;
+                    setSwitchDestTable(t);
+                    setSwitchDestDish(getNextDishNo(t));
+                  }}
                 >
                   {ALL_TABLES.map((tName) => (
                     <option key={tName} value={tName}>
@@ -3019,6 +3666,18 @@ function RestaurantPosCounter({
                     </option>
                   ))}
                 </select>
+              </label>
+
+              <label className="field-label">
+                To Dish
+                <input
+                  type="number"
+                  min={1}
+                  value={switchDestDish}
+                  onChange={(e) =>
+                    setSwitchDestDish(Math.max(1, Number(e.target.value) || 1))
+                  }
+                />
               </label>
             </div>
 
@@ -3041,6 +3700,7 @@ function RestaurantPosCounter({
         </div>
       )}
 
+      {/* MERGE TABLE DISHES MODAL */}
       {showMergeModal && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-[#0f172a]/60 p-4 backdrop-blur-sm">
           <form
@@ -3050,7 +3710,7 @@ function RestaurantPosCounter({
             <div className="mb-4 flex items-center justify-between">
               <div>
                 <p className="eyebrow">Combine Tickets</p>
-                <h3 className="font-display text-2xl">Merge Tables</h3>
+                <h3 className="font-display text-2xl">Merge Table Dishes</h3>
               </div>
               <button
                 type="button"
@@ -3062,44 +3722,96 @@ function RestaurantPosCounter({
             </div>
 
             <p className="mb-2 text-xs font-semibold text-[#475569]">
-              Choose 2 or more tables ({selectedMergeTables.length} selected):
+              Select 2 or more open dishes ({selectedMergeKeys.length}{" "}
+              selected):
             </p>
-            <div className="mb-4 grid max-h-56 grid-cols-5 gap-1.5 overflow-y-auto rounded-2xl border border-[#e2e8f0] p-2.5 text-xs">
-              {ALL_TABLES.map((tName) => {
-                const checked = selectedMergeTables.includes(tName);
-                return (
-                  <button
-                    key={tName}
-                    type="button"
-                    onClick={() => toggleMergeTableSelection(tName)}
-                    className={`rounded-xl border py-2 font-bold transition ${
-                      checked
-                        ? "border-[#16a34a] bg-[#dcfce7] text-[#14532d]"
-                        : "border-[#e2e8f0] bg-[#f8fafc] text-[#334155]"
-                    }`}
-                  >
-                    {tName}
-                  </button>
-                );
-              })}
+
+            <div className="mb-4 grid max-h-60 grid-cols-2 gap-2 overflow-y-auto rounded-2xl border border-[#e2e8f0] p-2.5 text-xs sm:grid-cols-3">
+              {(() => {
+                const entries: {
+                  key: string;
+                  label: string;
+                  totalAmt: number;
+                }[] = savedDiningOrders.map((ord) => {
+                  const dNum = parseDishNo(ord.orderCode);
+                  return {
+                    key: makeDishKey(ord.tableNo || "T1", dNum),
+                    label: `${ord.tableNo} · Dish ${dNum}`,
+                    totalAmt: ord.total,
+                  };
+                });
+
+                const currentKey = makeDishKey(tableNo, dishNo);
+                if (
+                  orderType === "Dining" &&
+                  lines.length > 0 &&
+                  !entries.some((e) => e.key === currentKey)
+                ) {
+                  entries.unshift({
+                    key: currentKey,
+                    label: `${tableNo} · Dish ${dishNo} (Current)`,
+                    totalAmt: total,
+                  });
+                }
+
+                if (!entries.length) {
+                  return (
+                    <p className="col-span-full py-6 text-center text-xs text-[#94a3b8]">
+                      No open table dishes to merge.
+                    </p>
+                  );
+                }
+
+                return entries.map((entry) => {
+                  const checked = selectedMergeKeys.includes(entry.key);
+                  return (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      onClick={() => toggleMergeDishSelection(entry.key)}
+                      className={`rounded-xl border p-2.5 text-left transition ${
+                        checked
+                          ? "border-[#16a34a] bg-[#dcfce7] text-[#14532d]"
+                          : "border-[#e2e8f0] bg-[#f8fafc] text-[#334155]"
+                      }`}
+                    >
+                      <div className="font-bold">{entry.label}</div>
+                      <div className="mt-0.5 font-mono text-[11px] text-[#15803d]">
+                        AED {entry.totalAmt.toFixed(2)}
+                      </div>
+                    </button>
+                  );
+                });
+              })()}
             </div>
 
-            <label className="field-label mb-4">
-              Target Table to Save Into
-              <select
-                value={mergeTargetTable}
-                onChange={(e) => setMergeTargetTable(e.target.value)}
-              >
-                {(selectedMergeTables.length
-                  ? selectedMergeTables
-                  : ALL_TABLES
-                ).map((tName) => (
-                  <option key={tName} value={tName}>
-                    {tName}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="mb-4 grid grid-cols-2 gap-3">
+              <label className="field-label">
+                Target Table
+                <select
+                  value={mergeTargetTable}
+                  onChange={(e) => setMergeTargetTable(e.target.value)}
+                >
+                  {ALL_TABLES.map((tName) => (
+                    <option key={tName} value={tName}>
+                      {tName}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field-label">
+                Target Dish
+                <input
+                  type="number"
+                  min={1}
+                  value={mergeTargetDish}
+                  onChange={(e) =>
+                    setMergeTargetDish(Math.max(1, Number(e.target.value) || 1))
+                  }
+                />
+              </label>
+            </div>
 
             <div className="flex gap-2">
               <button
@@ -3110,7 +3822,7 @@ function RestaurantPosCounter({
                 Cancel
               </button>
               <button
-                disabled={mergingOrder || selectedMergeTables.length < 2}
+                disabled={mergingOrder || selectedMergeKeys.length < 2}
                 className="primary-button flex-1 justify-center disabled:opacity-40"
               >
                 {mergingOrder ? "Merging…" : "Merge & Save"}
@@ -3120,14 +3832,16 @@ function RestaurantPosCounter({
         </div>
       )}
 
+      {/* OPEN ORDERS BY CHANNEL MODAL */}
       {showOpenTablesModal && (
         <div className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[#0f172a]/60 p-4 backdrop-blur-sm">
           <div className="my-6 w-full max-w-4xl rounded-3xl bg-white p-6 shadow-2xl">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <p className="eyebrow">Active Dining Floor</p>
+                <p className="eyebrow">Active Orders by Channel</p>
                 <h3 className="font-display text-2xl">
-                  Open Tables ({savedDiningOrders.length})
+                  Open {openOrdersTab} Orders (
+                  {openOrdersByChannel[openOrdersTab].length})
                 </h3>
               </div>
               <button
@@ -3139,8 +3853,25 @@ function RestaurantPosCounter({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-              {savedDiningOrders.map((ord) => (
+            <div className="mb-4 flex flex-wrap gap-1.5 border-b border-[#e2e8f0] pb-3">
+              {ORDER_TYPES.map((type) => (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => setOpenOrdersTab(type)}
+                  className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                    openOrdersTab === type
+                      ? "bg-[#0f172a] text-white"
+                      : "bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0]"
+                  }`}
+                >
+                  {type} ({openOrdersByChannel[type].length})
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
+              {openOrdersByChannel[openOrdersTab].map((ord) => (
                 <div
                   key={ord.id}
                   onClick={() => recallOrder(ord)}
@@ -3148,14 +3879,28 @@ function RestaurantPosCounter({
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-extrabold text-[#0f172a]">
-                      {ord.tableNo} ({ord.orderCode || ord.billNo})
+                      {ord.orderType === "Dining"
+                        ? `${ord.tableNo} · Dish ${parseDishNo(ord.orderCode)}`
+                        : `${ord.orderType} #${ord.billNo}`}
                     </span>
                     <span className="font-mono text-xs font-bold text-[#15803d]">
                       AED {ord.total.toFixed(2)}
                     </span>
                   </div>
                   <div className="mt-1 text-[11px] text-[#64748b]">
-                    PAX {ord.pax} · {ord.items.length} items
+                    {ord.orderType === "Dining" ? (
+                      <>
+                        PAX {ord.pax} · {ord.items.length} items
+                      </>
+                    ) : (
+                      <>
+                        {ord.customerName || "Walk-in"}
+                        {ord.customerPhone ? ` · ${ord.customerPhone}` : ""}
+                        {ord.deliveryServiceBy && ord.orderType !== "Takeaway"
+                          ? ` · ${ord.deliveryServiceBy}`
+                          : ""}
+                      </>
+                    )}
                   </div>
                   <div className="mt-2 space-y-1 border-t border-[#fde68a] pt-2">
                     {ord.items.map((it, i) => (
@@ -3174,9 +3919,9 @@ function RestaurantPosCounter({
                   </div>
                 </div>
               ))}
-              {!savedDiningOrders.length && (
+              {!openOrdersByChannel[openOrdersTab].length && (
                 <p className="col-span-full py-10 text-center text-xs text-[#94a3b8]">
-                  No open or saved tables right now.
+                  No open {openOrdersTab.toLowerCase()} orders right now.
                 </p>
               )}
             </div>
@@ -3184,6 +3929,7 @@ function RestaurantPosCounter({
         </div>
       )}
 
+      {/* PORTION PICKER MODAL */}
       {portionProduct && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-[#0f172a]/60 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl">
@@ -3219,6 +3965,7 @@ function RestaurantPosCounter({
         </div>
       )}
 
+      {/* MORE TOOLS MODAL */}
       {showOptionsModal && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-[#0f172a]/60 p-4 backdrop-blur-sm">
           <div className="w-full max-w-2xl rounded-3xl bg-white p-6 shadow-2xl">
@@ -3242,19 +3989,23 @@ function RestaurantPosCounter({
                 onClick={() => {
                   setShowOptionsModal(false);
                   setSwitchSourceTable(tableNo);
-                  setSwitchDestTable(tableNo === "T1" ? "T2" : "T1");
+                  setSwitchSourceDish(dishNo);
+                  const nextT = tableNo === "T1" ? "T2" : "T1";
+                  setSwitchDestTable(nextT);
+                  setSwitchDestDish(getNextDishNo(nextT));
                   setShowSwitchModal(true);
                 }}
                 className="secondary-button justify-center"
               >
-                Switch Table
+                Switch Table / Dish
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setShowOptionsModal(false);
-                  setSelectedMergeTables([]);
+                  setSelectedMergeKeys([]);
                   setMergeTargetTable(tableNo);
+                  setMergeTargetDish(dishNo);
                   setShowMergeModal(true);
                 }}
                 className="secondary-button justify-center"
@@ -3265,11 +4016,12 @@ function RestaurantPosCounter({
                 type="button"
                 onClick={() => {
                   setShowOptionsModal(false);
+                  setOpenOrdersTab(orderType);
                   setShowOpenTablesModal(true);
                 }}
                 className="secondary-button justify-center"
               >
-                Open Tables ({savedDiningOrders.length})
+                Open Orders ({data.openOrders.length})
               </button>
               <button
                 type="button"
@@ -3294,6 +4046,11 @@ function RestaurantPosCounter({
                 onClick={() => {
                   if (role !== "owner" && !permissions.allowSplitOrder) {
                     return notify("Split bill is disabled");
+                  }
+                  if (!counterShift) {
+                    setShowOptionsModal(false);
+                    setShowOpenCounterModal(true);
+                    return notify("Open the counter first");
                   }
                   setShowOptionsModal(false);
                   setPayMethod("Split");
@@ -3322,31 +4079,12 @@ function RestaurantPosCounter({
               >
                 Open Cash Drawer
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowOptionsModal(false);
-                  printUserReport("X");
-                }}
-                className="secondary-button justify-center"
-              >
-                Print X-Report ({currentUserName})
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowOptionsModal(false);
-                  printUserReport("Y");
-                }}
-                className="secondary-button justify-center"
-              >
-                Print Y-Report ({currentUserName})
-              </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* PAYMENT MODAL */}
       {showPaymentModal && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-[#0f172a]/70 p-4 backdrop-blur-sm">
           <form
@@ -3357,7 +4095,9 @@ function RestaurantPosCounter({
               <div>
                 <p className="eyebrow">
                   {orderType} ·{" "}
-                  {orderType === "Dining" ? `Table ${tableNo}` : `#${billNo}`}
+                  {orderType === "Dining"
+                    ? `${tableNo} · Dish ${dishNo}`
+                    : `#${billNo}`}
                 </p>
                 <h3 className="font-display text-2xl">
                   Settle <Money value={total} />
@@ -3511,6 +4251,7 @@ function RestaurantPosCounter({
         </div>
       )}
 
+      {/* RECEIPT MODAL */}
       {receipt && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-[#0f172a]/70 p-4 backdrop-blur-sm">
           <div className="w-full max-w-[370px] rounded-2xl bg-white p-5 shadow-2xl">
@@ -3563,7 +4304,7 @@ function RestaurantPosCounter({
                   <span>Channel:</span>
                   <span>
                     {receipt.orderType || "Dining"}
-                    {receipt.tableNo ? ` · Table ${receipt.tableNo}` : ""}
+                    {receipt.tableNo ? ` · ${receipt.tableNo}` : ""}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -3657,6 +4398,566 @@ function RestaurantPosCounter({
           </div>
         </div>
       )}
+
+      {/* OPEN COUNTER MODAL */}
+      {showOpenCounterModal && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-[#0f172a]/60 p-4 backdrop-blur-sm">
+          <form
+            onSubmit={handleOpenCounterSubmit}
+            className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl"
+          >
+            <div className="mb-4 flex items-start justify-between">
+              <div>
+                <p className="eyebrow">
+                  {branchName} · {registerId}
+                </p>
+                <h3 className="font-display text-2xl">
+                  {counterShift ? "Update Opening Float" : "Open Counter"}
+                </h3>
+                <p className="mt-1 text-xs text-[#64748b]">
+                  Cashier: <strong>{currentUserName}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOpenCounterModal(false)}
+                className="icon-button text-lg"
+              >
+                ×
+              </button>
+            </div>
+
+            {counterShift && (
+              <div className="mb-4 rounded-xl bg-[#f0fdf4] px-3.5 py-2.5 text-xs text-[#166534]">
+                Opened by <strong>{counterShift.openedBy}</strong> at{" "}
+                {dateTime(counterShift.openedAt)}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <label className="field-label">
+                Opening Cash Float (AED)
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  required
+                  autoFocus
+                  value={openFloatInput}
+                  onChange={(e) => setOpenFloatInput(e.target.value)}
+                  placeholder="0.00"
+                />
+              </label>
+              <label className="field-label">
+                Notes (optional)
+                <input
+                  value={openNotesInput}
+                  onChange={(e) => setOpenNotesInput(e.target.value)}
+                  placeholder="e.g. Morning shift starting cash"
+                />
+              </label>
+            </div>
+
+            <div className="mt-5 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setShowOpenCounterModal(false)}
+                className="secondary-button flex-1 justify-center"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={openingCounter}
+                className="primary-button flex-1 justify-center"
+              >
+                {openingCounter ? "Opening…" : "Confirm Opening"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* X-REPORT MODAL (MID-SHIFT SNAPSHOT, NO CLOSE) */}
+      {showXModal &&
+        (() => {
+          const xStats = summarizeSales(xSales);
+          const expectedDrawer =
+            (counterShift?.openingFloat || 0) + xStats.cashSales;
+
+          return (
+            <div className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[#0f172a]/60 p-4 backdrop-blur-sm">
+              <div className="my-6 w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl">
+                <div className="mb-4 flex items-start justify-between">
+                  <div>
+                    <p className="eyebrow">Mid-Shift Check (No Close)</p>
+                    <h3 className="font-display text-2xl">
+                      X-Report · {todayKey}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowXModal(false)}
+                    className="icon-button text-lg"
+                  >
+                    ×
+                  </button>
+                </div>
+
+                {canCloseFullDay && (
+                  <div className="mb-3 grid grid-cols-2 rounded-xl bg-[#f1f5f9] p-1 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setXScope("shift")}
+                      className={`rounded-lg py-2 ${
+                        xScope === "shift"
+                          ? "bg-white text-[#0f172a] shadow-xs"
+                          : "text-[#64748b]"
+                      }`}
+                    >
+                      My Shift ({currentUserName})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setXScope("day")}
+                      className={`rounded-lg py-2 ${
+                        xScope === "day"
+                          ? "bg-white text-[#0f172a] shadow-xs"
+                          : "text-[#64748b]"
+                      }`}
+                    >
+                      All Cashiers
+                    </button>
+                  </div>
+                )}
+
+                <div className="space-y-1.5 rounded-2xl bg-[#f8fafc] p-4 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">Receipts</span>
+                    <strong>{xStats.receiptCount}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">
+                      Open Unsettled Orders
+                    </span>
+                    <strong>{data.openOrders.length}</strong>
+                  </div>
+                  <div className="my-1 border-t border-[#e2e8f0]" />
+                  {ORDER_TYPES.map((ch) => (
+                    <div key={ch} className="flex justify-between">
+                      <span className="text-[#64748b]">
+                        {ch} ({xStats.byChannel[ch].count})
+                      </span>
+                      <span className="font-mono">
+                        <Money value={xStats.byChannel[ch].total} />
+                      </span>
+                    </div>
+                  ))}
+                  <div className="my-1 border-t border-[#e2e8f0]" />
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">Cash</span>
+                    <span className="font-mono">
+                      <Money value={xStats.cashSales} />
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">Card</span>
+                    <span className="font-mono">
+                      <Money value={xStats.cardSales} />
+                    </span>
+                  </div>
+                  {xStats.splitSales > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-[#64748b]">Split</span>
+                      <span className="font-mono">
+                        <Money value={xStats.splitSales} />
+                      </span>
+                    </div>
+                  )}
+                  {xStats.creditSales > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-[#64748b]">Credit</span>
+                      <span className="font-mono">
+                        <Money value={xStats.creditSales} />
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">VAT (5%)</span>
+                    <span className="font-mono">
+                      <Money value={xStats.vatCollected} />
+                    </span>
+                  </div>
+                  <div className="my-1 border-t border-[#e2e8f0]" />
+                  <div className="flex justify-between text-sm font-bold text-[#0f172a]">
+                    <span>Total Sales</span>
+                    <Money value={xStats.totalSales} />
+                  </div>
+                  <div className="flex justify-between font-semibold text-[#166534]">
+                    <span>Expected Cash in Drawer</span>
+                    <Money value={expectedDrawer} />
+                  </div>
+                </div>
+
+                <div className="mt-5 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!xSales.length) {
+                        return notify("No sales to print on X-Report");
+                      }
+                      const label = `${todayKey} (X · ${xScope === "shift" ? currentUserName : "All"})`;
+                      try {
+                        await printDailySummary(xSales, label, hw);
+                        notify("X-Report sent to printer");
+                      } catch {
+                        printBrowserDailySummary(xSales, label, hw);
+                      }
+                    }}
+                    className="primary-button flex-1 justify-center"
+                  >
+                    Print X-Report
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowXModal(false)}
+                    className="secondary-button flex-1 justify-center"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* SEPARATE SHIFT Z-REPORT & DAY CLOSE MODAL */}
+      {showZModal &&
+        (() => {
+          const zStats = summarizeSales(zScopedSales);
+          const openFloatNum = Math.max(0, Number(zOpeningFloat) || 0);
+          const paidOutNum = Math.max(0, Number(zCashPaidOut) || 0);
+          const expectedCash =
+            Math.round((openFloatNum + zStats.cashSales - paidOutNum) * 100) /
+            100;
+          const countedNum = Number(zCountedCash) || 0;
+          const variance =
+            zCountedCash === ""
+              ? 0
+              : Math.round((countedNum - expectedCash) * 100) / 100;
+          const orderedReceipts = [...zScopedSales].sort((a, b) =>
+            a.at.localeCompare(b.at),
+          );
+
+          async function handleSubmitZReport(e: FormEvent) {
+            e.preventDefault();
+            if (zScope === "day" && data.openOrders.length > 0) {
+              notify(
+                `Note: ${data.openOrders.length} open order(s) remain unsettled`,
+              );
+            }
+            setClosingCounter(true);
+            try {
+              const res = await request("/z-reports", role, {
+                method: "POST",
+                body: JSON.stringify({
+                  reportDate: zDate,
+                  reportScope: zScope,
+                  cashierName:
+                    zScope === "shift" ? currentUserName : "All Cashiers",
+                  registerId,
+                  branchName,
+                  firstReceipt: orderedReceipts[0]?.id || null,
+                  lastReceipt:
+                    orderedReceipts[orderedReceipts.length - 1]?.id || null,
+                  receiptCount: zStats.receiptCount,
+                  grossSales: zStats.grossSales,
+                  discounts: zStats.discounts,
+                  netTaxable: zStats.netTaxable,
+                  vatCollected: zStats.vatCollected,
+                  totalSales: zStats.totalSales,
+                  cashSales: zStats.cashSales,
+                  cardSales: zStats.cardSales + zStats.splitSales,
+                  openingFloat: openFloatNum,
+                  cashPaidOut: paidOutNum,
+                  countedCash: countedNum,
+                  notes:
+                    zNotes.trim() ||
+                    (zScope === "shift"
+                      ? `Shift Z · ${currentUserName}`
+                      : `Day Close · ${branchName}`),
+                }),
+              });
+              onData({ ...fallback, ...res.state });
+              saveCounterShift(registerId, null);
+              setCounterShift(null);
+              setShowZModal(false);
+              setActiveZReport(res.report);
+              notify(
+                zScope === "shift"
+                  ? `${res.report.zNumber} shift Z-Report saved (day remains open)`
+                  : `${res.report.zNumber} Day Close saved`,
+              );
+
+              if (role === "owner" || permissions.printDayCloseOnClose) {
+                try {
+                  await printZReport(res.report, hw);
+                } catch {
+                  // Preview modal remains open for browser print
+                }
+              }
+            } catch (err) {
+              notify((err as Error).message);
+            } finally {
+              setClosingCounter(false);
+            }
+          }
+
+          return (
+            <div className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[#0f172a]/70 p-4 backdrop-blur-sm">
+              <form
+                onSubmit={handleSubmitZReport}
+                className="my-6 w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl"
+              >
+                <div className="mb-4 flex items-start justify-between">
+                  <div>
+                    <p className="eyebrow">
+                      {zScope === "shift"
+                        ? "Shift Handover (Does Not Close Day)"
+                        : "End of Day Closeout (All Cashiers)"}
+                    </p>
+                    <h3 className="font-display text-2xl">
+                      {zScope === "shift" ? "Shift Z-Report" : "Close Day"} ·{" "}
+                      {zDate}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowZModal(false)}
+                    className="icon-button text-lg"
+                  >
+                    ×
+                  </button>
+                </div>
+
+                {zScope === "shift" && (
+                  <div className="mb-3">
+                    <span className="field-label">Cashier</span>
+                    <div className="mt-1 flex items-center justify-between rounded-xl border border-[#e2e8f0] bg-[#f8fafc] px-3.5 py-2 text-xs font-semibold text-[#0f172a]">
+                      <span>{currentUserName}</span>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#15803d]">
+                        Current login
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="mb-4 space-y-1.5 rounded-2xl bg-[#f8fafc] p-4 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">Receipts</span>
+                    <strong>{zStats.receiptCount}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">Cash Sales</span>
+                    <Money value={zStats.cashSales} />
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">Card / Split Sales</span>
+                    <Money value={zStats.cardSales + zStats.splitSales} />
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#64748b]">Output VAT (5%)</span>
+                    <Money value={zStats.vatCollected} />
+                  </div>
+                  <div className="flex justify-between border-t border-[#e2e8f0] pt-1.5 text-sm font-bold">
+                    <span>Total Sales</span>
+                    <Money value={zStats.totalSales} />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="field-label">
+                    Opening Float
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={zOpeningFloat}
+                      onChange={(e) => setZOpeningFloat(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    Cash Paid Out
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={zCashPaidOut}
+                      onChange={(e) => setZCashPaidOut(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label col-span-2">
+                    Actual Counted Cash in Drawer (AED)
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      required
+                      value={zCountedCash}
+                      onChange={(e) => setZCountedCash(e.target.value)}
+                      placeholder="Count cash and enter amount…"
+                    />
+                  </label>
+                  <label className="field-label col-span-2">
+                    Closeout Notes (optional)
+                    <input
+                      value={zNotes}
+                      onChange={(e) => setZNotes(e.target.value)}
+                      placeholder="e.g. Handed cash to manager / safe"
+                    />
+                  </label>
+                </div>
+
+                <div className="mt-4 flex items-center justify-between rounded-xl bg-[#f0fdf4] px-3.5 py-2.5 text-xs">
+                  <span className="text-[#475569]">
+                    Expected:{" "}
+                    <strong>
+                      <Money value={expectedCash} />
+                    </strong>
+                  </span>
+                  <span
+                    className={`font-bold ${
+                      zCountedCash === ""
+                        ? "text-[#64748b]"
+                        : variance === 0
+                          ? "text-[#15803d]"
+                          : variance > 0
+                            ? "text-[#1d4ed8]"
+                            : "text-[#dc2626]"
+                    }`}
+                  >
+                    {zCountedCash === "" ? (
+                      "Enter count"
+                    ) : variance === 0 ? (
+                      "Balanced"
+                    ) : variance > 0 ? (
+                      <>
+                        Over: +<Money value={variance} />
+                      </>
+                    ) : (
+                      <>
+                        Short: −<Money value={Math.abs(variance)} />
+                      </>
+                    )}
+                  </span>
+                </div>
+
+                <div className="mt-5 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowZModal(false)}
+                    className="secondary-button flex-1 justify-center"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    disabled={closingCounter}
+                    className="primary-button flex-1 justify-center"
+                  >
+                    {closingCounter
+                      ? "Saving…"
+                      : zScope === "shift"
+                        ? "Print Shift Z-Report"
+                        : "Close Day & Print"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          );
+        })()}
+
+      {/* SAVED OFFICIAL Z-REPORT PREVIEW MODAL */}
+      {activeZReport && (
+        <div className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[#0f172a]/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl">
+            <div className="mb-4 flex items-start justify-between">
+              <div>
+                <p className="eyebrow">
+                  {activeZReport.reportScope === "shift"
+                    ? `Shift Z-Report · ${activeZReport.cashierName || activeZReport.closedBy}`
+                    : "Official Day Close Z-Report"}
+                </p>
+                <h3 className="font-display text-2xl">
+                  {activeZReport.zNumber} · {activeZReport.reportDate}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveZReport(null)}
+                className="icon-button text-lg"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="space-y-1.5 rounded-2xl bg-[#f8fafc] p-4 text-xs">
+              <div className="flex justify-between">
+                <span className="text-[#64748b]">Receipts</span>
+                <strong>{activeZReport.receiptCount}</strong>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#64748b]">Net Taxable (Ex-VAT)</span>
+                <Money value={activeZReport.netTaxable} />
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#64748b]">Output VAT</span>
+                <Money value={activeZReport.vatCollected} />
+              </div>
+              <div className="flex justify-between font-bold">
+                <span>Total Sales</span>
+                <Money value={activeZReport.totalSales} />
+              </div>
+              <div className="my-1 border-t border-[#e2e8f0]" />
+              <div className="flex justify-between">
+                <span className="text-[#64748b]">Opening Float</span>
+                <Money value={activeZReport.openingFloat} />
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#64748b]">Cash Sales</span>
+                <Money value={activeZReport.cashSales} />
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#64748b]">Expected Cash</span>
+                <Money value={activeZReport.expectedCash} />
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#64748b]">Counted Cash</span>
+                <Money value={activeZReport.countedCash} />
+              </div>
+              <div className="flex justify-between font-bold">
+                <span>Cash Variance</span>
+                <Money value={activeZReport.cashVariance} />
+              </div>
+            </div>
+
+            <div className="mt-5 flex gap-2">
+              <button
+                type="button"
+                onClick={() => printBrowserZReport(activeZReport, hw)}
+                className="secondary-button flex-1 justify-center"
+              >
+                Print / PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveZReport(null)}
+                className="primary-button flex-1 justify-center"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3738,10 +5039,12 @@ function SimpleOverview({
     (n, sale) => n + sale.items.reduce((x, i) => x + i.quantity, 0),
     0,
   );
-  const low = data.products.filter((p) => p.quantity <= p.lowAt);
-  const healthyProducts = data.products.length - low.length;
-  const stockHealth = data.products.length
-    ? Math.round((healthyProducts / data.products.length) * 100)
+
+  const inventoryProducts = data.products.filter((p) => p.type !== "menu");
+  const low = inventoryProducts.filter((p) => p.quantity <= p.lowAt);
+  const healthyProducts = inventoryProducts.length - low.length;
+  const stockHealth = inventoryProducts.length
+    ? Math.round((healthyProducts / inventoryProducts.length) * 100)
     : 100;
 
   const categories = useMemo(() => {
@@ -3826,7 +5129,7 @@ function SimpleOverview({
             Good morning, {firstName}.
           </h2>
           <p className="mt-2 text-sm text-[#687168]">
-            Shop performance for {periodName}.
+            Restaurant performance for {periodName}.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -3981,7 +5284,7 @@ function SimpleOverview({
         <OverviewMetric
           label="Low stock"
           value={`${low.length}`}
-          note={`${data.openOrders.length} open tables`}
+          note={`${data.openOrders.length} open orders`}
           icon="bell"
           warning={low.length > 0}
         />
@@ -4015,8 +5318,8 @@ function SimpleOverview({
             />
           </div>
           <p className="mt-2 text-[11px] text-[#64748b]">
-            {healthyProducts} of {data.products.length} items above reorder
-            level
+            {healthyProducts} of {inventoryProducts.length} inventory items
+            above reorder level
           </p>
         </div>
       </div>
@@ -4331,7 +5634,7 @@ function OverviewMetric({
 }
 
 // ============================================================================
-// SUPPORTING SCREENS (RECEIVING = STOCK MATERIALS FOR REPORTING & INVENTORY)
+// SUPPORTING SCREENS (RECEIVING -> INVENTORY ONLY, SEPARATED FROM MENU)
 // ============================================================================
 function CategoriesPage({ notify }: { notify: (s: string) => void }) {
   const [cats, setCats] = useState<CategoryGroup[]>(() => loadCategories());
@@ -4408,20 +5711,20 @@ function Receiving({
     invoiceNumber: "",
     name: "",
     category: "Stock Materials",
-    unit: "kg",
+    unit: "pcs",
     supplierItemcode: "",
     quantity: "10",
     cost: "",
     price: "0",
     barcode: `SM-${Date.now().toString().slice(-7)}`,
-    kotStation: "Stock",
+    kotStation: "Bar",
   });
   const [saving, setSaving] = useState(false);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!form.name || !Number(form.cost)) {
-      return notify("Enter stock material name and cost");
+      return notify("Enter inventory item name and cost");
     }
     setSaving(true);
     try {
@@ -4440,10 +5743,11 @@ function Receiving({
         ...form,
         name: "",
         cost: "",
+        price: "0",
         invoiceNumber: "",
         barcode: `SM-${Date.now().toString().slice(-7)}`,
       });
-      notify("Stock material logged for reports & inventory");
+      notify("Inventory stock recorded");
     } catch (err) {
       notify((err as Error).message);
     } finally {
@@ -4454,18 +5758,34 @@ function Receiving({
   return (
     <form onSubmit={submit} className="card mx-auto max-w-2xl space-y-4 p-6">
       <div>
-        <p className="eyebrow">Stock Materials · Reports & Inventory</p>
-        <h2 className="font-display text-2xl">Receive Stock Materials</h2>
+        <p className="eyebrow">
+          Inventory Receiving · Drinks & Stock Materials
+        </p>
+        <h2 className="font-display text-2xl">Receive Inventory Stock</h2>
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="field-label sm:col-span-2">
-          Material Name
+          Item Name
           <input
             required
             value={form.name}
             onChange={(e) => setForm({ ...form, name: e.target.value })}
-            placeholder="e.g. Beef, Flour, Cooking Oil, Cups…"
+            placeholder="e.g. Water Bottle 500ml, Coca-Cola, Beef, Cooking Oil…"
           />
+        </label>
+        <label className="field-label">
+          Category
+          <select
+            value={form.category}
+            onChange={(e) => setForm({ ...form, category: e.target.value })}
+          >
+            <option value="Stock Materials">Stock Materials</option>
+            {loadCategories().map((c) => (
+              <option key={c.id} value={c.name}>
+                {c.name}
+              </option>
+            ))}
+          </select>
         </label>
         <label className="field-label">
           Supplier / Merchant
@@ -4507,10 +5827,10 @@ function Receiving({
           <input
             value={form.unit}
             onChange={(e) => setForm({ ...form, unit: e.target.value })}
-            placeholder="kg, pcs, box, liter…"
+            placeholder="pcs, bottle, kg, box…"
           />
         </label>
-        <label className="field-label sm:col-span-2">
+        <label className="field-label">
           Unit Cost (AED)
           <input
             type="number"
@@ -4521,9 +5841,20 @@ function Receiving({
             placeholder="0.00"
           />
         </label>
+        <label className="field-label sm:col-span-2">
+          Selling Price (AED · leave 0 for kitchen-only raw stock)
+          <input
+            type="number"
+            step="0.01"
+            min="0"
+            value={form.price}
+            onChange={(e) => setForm({ ...form, price: e.target.value })}
+            placeholder="0.00"
+          />
+        </label>
       </div>
       <button disabled={saving} className="primary-button">
-        {saving ? "Saving…" : "Record Stock Material"}
+        {saving ? "Saving…" : "Record Inventory Stock"}
       </button>
     </form>
   );
@@ -4543,10 +5874,12 @@ function Inventory({
     role === "owner" ||
     permissions.showCostOnPriceCheck ||
     permissions.viewFinancials;
-  const rows = data.products.filter((p) =>
-    `${p.name} ${p.category} ${p.barcode}`
-      .toLowerCase()
-      .includes(search.toLowerCase()),
+  const rows = data.products.filter(
+    (p) =>
+      p.type !== "menu" &&
+      `${p.name} ${p.category} ${p.barcode}`
+        .toLowerCase()
+        .includes(search.toLowerCase()),
   );
 
   return (
@@ -4555,10 +5888,10 @@ function Inventory({
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search items…"
+          placeholder="Search inventory items…"
           className="w-72 rounded-xl border border-[#cbd5e1] px-3 py-1.5 text-xs"
         />
-        <span className="badge">{rows.length} items</span>
+        <span className="badge">{rows.length} inventory items</span>
       </div>
       <div className="table-wrap">
         <table>
@@ -4568,7 +5901,7 @@ function Inventory({
               <th>Category</th>
               <th>Stock</th>
               {showCost && <th className="text-right">Cost</th>}
-              <th className="text-right">Price</th>
+              <th className="text-right">Selling Price</th>
             </tr>
           </thead>
           <tbody>
@@ -4577,11 +5910,7 @@ function Inventory({
                 <td className="font-semibold">{p.name}</td>
                 <td>{p.category}</td>
                 <td className="text-xs">
-                  {p.portions && p.portions.length > 0
-                    ? p.portions
-                        .map((pt) => `${pt.label}: AED ${pt.price.toFixed(2)}`)
-                        .join(" · ")
-                    : `${p.quantity} ${p.unit || ""}`}
+                  {p.quantity} {p.unit || ""}
                 </td>
                 {showCost && (
                   <td className="text-right font-mono text-xs">
@@ -4589,10 +5918,20 @@ function Inventory({
                   </td>
                 )}
                 <td className="text-right font-semibold">
-                  <Money value={p.price} />
+                  {p.price > 0 ? <Money value={p.price} /> : "—"}
                 </td>
               </tr>
             ))}
+            {!rows.length && (
+              <tr>
+                <td
+                  colSpan={showCost ? 5 : 4}
+                  className="p-8 text-center text-xs text-[#94a3b8]"
+                >
+                  No received inventory items yet.
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -5295,6 +6634,8 @@ function LoginPage({
           <div>
             <div className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-[#86efac]">
               <span>Nova POS</span>
+              <span className="text-white/40">·</span>
+              <span className="text-white">Fidel Lounge</span>
             </div>
             <h1 className="mt-5 font-display text-3xl leading-tight md:text-4xl">
               Simplify management with our dashboard
@@ -5312,13 +6653,18 @@ function LoginPage({
         >
           <div className="mx-auto w-full max-w-sm">
             <div className="mb-6 text-center">
-              <div className="mx-auto mb-3 flex items-center justify-center gap-2">
-                <div className="grid h-9 w-9 place-items-center rounded-xl bg-[#16a34a] text-white shadow-xs">
-                  <Icon name="trend" size={18} />
+              <div className="mx-auto mb-3 flex items-center justify-center gap-2.5">
+                <div className="grid h-10 w-10 place-items-center rounded-xl bg-[#16a34a] text-white shadow-xs">
+                  <Icon name="trend" size={19} />
                 </div>
-                <span className="font-display text-2xl font-bold text-[#0f172a]">
-                  Nova POS
-                </span>
+                <div className="text-left">
+                  <div className="font-display text-2xl font-bold leading-none text-[#0f172a]">
+                    Nova POS
+                  </div>
+                  <div className="mt-1 text-[11px] font-bold uppercase tracking-[.16em] text-[#15803d]">
+                    Fidel Lounge
+                  </div>
+                </div>
               </div>
               <h2 className="font-display text-2xl font-bold text-[#0f172a]">
                 Welcome Back
@@ -5394,7 +6740,6 @@ function LoginPage({
     </div>
   );
 }
-
 function StaffLogin({
   onClose,
   onLogin,
